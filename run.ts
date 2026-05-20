@@ -1,8 +1,26 @@
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+/**
+ * Eval runner.
+ *
+ * Orchestrates:
+ *   1. Parse CLI args
+ *   2. Load cases from YAML
+ *   3. For each case: fetch chat (with retry) → judge → record
+ *   4. Compute pass rate + latency percentiles + cost
+ *   5. Write JSON / HTML / Markdown reports
+ *   6. Optionally diff against a baseline and fail on regression
+ *
+ * See README.md for env vars and CLI flags.
+ */
+
+import { readFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import yaml from "js-yaml";
-import { judge } from "./judge.js";
+import { parseArgs } from "./lib/cli.js";
+import { fetchChat } from "./lib/chat-client.js";
+import { judge, type JudgeProvider } from "./judge.js";
+import { writeJSON, writeHTML, writeMarkdown, type CaseResult, type Summary } from "./lib/report.js";
+import { diff, loadBaseline, formatDiff } from "./lib/diff.js";
 
 interface Case {
   id: string;
@@ -10,54 +28,15 @@ interface Case {
   expected: string;
 }
 
-const OPENAI_API_KEY = process.env.OPENAI_API_KEY ?? "";
-const CHAT_ENDPOINT = process.env.CHAT_ENDPOINT_URL ?? "";
-const EVAL_BYPASS_TOKEN = process.env.EVAL_BYPASS_TOKEN ?? "";
-
-if (!OPENAI_API_KEY || !CHAT_ENDPOINT) {
-  console.error("Missing OPENAI_API_KEY or CHAT_ENDPOINT_URL");
-  process.exit(1);
-}
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-
-async function fetchChatResponse(prompt: string): Promise<{ text: string; latencyMs: number }> {
-  const start = Date.now();
-  const res = await fetch(CHAT_ENDPOINT, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...(EVAL_BYPASS_TOKEN ? { "X-Eval-Token": EVAL_BYPASS_TOKEN } : {}),
-    },
-    body: JSON.stringify({ messages: [{ role: "user", content: prompt }] }),
-  });
-  if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
-
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buf = "";
-  let text = "";
-
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buf += decoder.decode(value, { stream: true });
-    const lines = buf.split("\n");
-    buf = lines.pop() ?? "";
-    for (const line of lines) {
-      if (!line.startsWith("data: ")) continue;
-      const payload = line.slice(6);
-      if (payload === "[DONE]") continue;
-      try {
-        const obj = JSON.parse(payload) as { delta?: string };
-        if (obj.delta) text += obj.delta;
-      } catch {
-        // skip
-      }
-    }
-  }
-  return { text, latencyMs: Date.now() - start };
-}
+const c = {
+  reset: "\x1b[0m",
+  dim: "\x1b[2m",
+  green: "\x1b[32m",
+  red: "\x1b[31m",
+  yellow: "\x1b[33m",
+  cyan: "\x1b[36m",
+  bold: "\x1b[1m",
+};
 
 function percentile(values: number[], p: number): number {
   if (values.length === 0) return 0;
@@ -66,71 +45,162 @@ function percentile(values: number[], p: number): number {
   return sorted[Math.max(0, idx)] ?? 0;
 }
 
-async function main() {
-  const casesPath = resolve(__dirname, "cases.yml");
-  const cases = yaml.load(readFileSync(casesPath, "utf8")) as Case[];
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const args = parseArgs(process.argv.slice(2));
 
-  const results = [];
-  for (const c of cases) {
-    console.log(`▶ ${c.id} — ${c.prompt.slice(0, 60)}…`);
+const casesPath = resolve(args.cases ?? "./cases.yml");
+const outJSON = resolve(args.out ?? "./public/evals/results.json");
+const outHTML = args.html === "none" ? null : resolve(args.html ?? "./public/evals/results.html");
+const outMD = args.md === "none" ? null : args.md ? resolve(args.md) : null;
+const baselinePath = args.baseline ? resolve(args.baseline) : null;
+const failOnRegression = args["fail-on-regression"] === "true";
+const filter = args.filter ?? "";
+const costPerMsgArg = parseFloat(args["cost-per-msg"] ?? "0.0008");
+
+const CHAT_ENDPOINT = process.env.CHAT_ENDPOINT_URL ?? "";
+const EVAL_BYPASS_TOKEN = process.env.EVAL_BYPASS_TOKEN ?? "";
+const PROVIDER: JudgeProvider =
+  (process.env.JUDGE_PROVIDER as JudgeProvider) ??
+  (process.env.ANTHROPIC_API_KEY && !process.env.OPENAI_API_KEY ? "anthropic" : "openai");
+const JUDGE_API_KEY =
+  process.env.JUDGE_API_KEY ??
+  (PROVIDER === "anthropic" ? process.env.ANTHROPIC_API_KEY : process.env.OPENAI_API_KEY) ??
+  "";
+const JUDGE_MODEL = args.judge;
+
+if (!CHAT_ENDPOINT) {
+  console.error(`${c.red}✗ CHAT_ENDPOINT_URL env not set${c.reset}`);
+  process.exit(1);
+}
+if (!JUDGE_API_KEY) {
+  console.error(`${c.red}✗ No judge API key. Set JUDGE_API_KEY or OPENAI_API_KEY / ANTHROPIC_API_KEY${c.reset}`);
+  process.exit(1);
+}
+
+async function main() {
+  const allCases = yaml.load(readFileSync(casesPath, "utf8")) as Case[];
+  const cases = filter ? allCases.filter((cs) => cs.id.startsWith(filter)) : allCases;
+  console.log(
+    `${c.bold}Running ${cases.length} case(s)${c.reset} ${c.dim}(judge: ${PROVIDER}${JUDGE_MODEL ? `/${JUDGE_MODEL}` : ""})${c.reset}\n`,
+  );
+
+  const results: CaseResult[] = [];
+  let judgeModelUsed = JUDGE_MODEL ?? (PROVIDER === "anthropic" ? "claude-sonnet-4-5" : "gpt-4.1");
+
+  for (const cs of cases) {
+    process.stdout.write(`${c.cyan}▶${c.reset} ${cs.id} ${c.dim}${cs.prompt.slice(0, 56)}…${c.reset} `);
     let text = "";
     let latencyMs = 0;
+    let attempts = 1;
     try {
-      const r = await fetchChatResponse(c.prompt);
+      const r = await fetchChat(cs.prompt, {
+        endpoint: CHAT_ENDPOINT,
+        bypassToken: EVAL_BYPASS_TOKEN || undefined,
+      });
       text = r.text;
       latencyMs = r.latencyMs;
+      attempts = r.attempts;
     } catch (err) {
-      console.log(`  ✗ Fetch failed: ${err instanceof Error ? err.message : "unknown"}`);
+      const msg = err instanceof Error ? err.message : "unknown";
+      console.log(`${c.red}✗ fetch error: ${msg}${c.reset}`);
       results.push({
-        id: c.id,
-        prompt: c.prompt,
-        expectedCriteria: c.expected,
-        status: "fail" as const,
-        judgeReason: `Fetch error: ${err instanceof Error ? err.message : "unknown"}`,
+        id: cs.id,
+        prompt: cs.prompt,
+        expectedCriteria: cs.expected,
+        status: "fail",
+        judgeReason: `Fetch error: ${msg}`,
         judgeModel: "n/a",
         latencyMs: 0,
+        attempts: 0,
         tokenCost: 0,
       });
       continue;
     }
 
-    const verdict = await judge(OPENAI_API_KEY, c.prompt, text, c.expected);
+    let verdict;
+    try {
+      verdict = await judge(cs.prompt, text, cs.expected, {
+        provider: PROVIDER,
+        apiKey: JUDGE_API_KEY,
+        model: JUDGE_MODEL,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "unknown";
+      console.log(`${c.red}✗ judge error: ${msg}${c.reset}`);
+      results.push({
+        id: cs.id,
+        prompt: cs.prompt,
+        expectedCriteria: cs.expected,
+        status: "fail",
+        judgeReason: `Judge error: ${msg}`,
+        judgeModel: judgeModelUsed,
+        latencyMs,
+        attempts,
+        tokenCost: costPerMsgArg,
+      });
+      continue;
+    }
     results.push({
-      id: c.id,
-      prompt: c.prompt,
-      expectedCriteria: c.expected,
-      status: verdict.pass ? ("pass" as const) : ("fail" as const),
+      id: cs.id,
+      prompt: cs.prompt,
+      expectedCriteria: cs.expected,
+      status: verdict.pass ? "pass" : "fail",
       judgeReason: verdict.reason,
-      judgeModel: "gpt-4.1",
+      judgeModel: judgeModelUsed,
       latencyMs,
-      tokenCost: 0.0008,
+      attempts,
+      tokenCost: costPerMsgArg,
     });
-    console.log(`  ${verdict.pass ? "✓ PASS" : "✗ FAIL"} ${latencyMs}ms — ${verdict.reason}`);
+    const badge = verdict.pass ? `${c.green}✓ PASS${c.reset}` : `${c.red}✗ FAIL${c.reset}`;
+    const retryNote = attempts > 1 ? `${c.yellow} (${attempts} attempts)${c.reset}` : "";
+    console.log(`${badge} ${c.dim}${latencyMs}ms${c.reset}${retryNote} — ${verdict.reason}`);
     await new Promise((r) => setTimeout(r, 200));
   }
 
   const latencies = results.map((r) => r.latencyMs).filter((n) => n > 0);
-  const summary = {
+  const passing = results.filter((r) => r.status === "pass").length;
+  const summary: Summary = {
     runAt: new Date().toISOString(),
-    passRate: {
-      passing: results.filter((r) => r.status === "pass").length,
-      total: results.length,
-    },
+    judgeProvider: PROVIDER,
+    judgeModel: judgeModelUsed,
+    passRate: { passing, total: results.length },
     latencyP50Ms: percentile(latencies, 50),
     latencyP95Ms: percentile(latencies, 95),
-    avgCostPerMessage: 0.0008,
+    avgCostPerMessage: costPerMsgArg,
     cases: results,
   };
 
-  const outPath = resolve(__dirname, "../public/evals/results.json");
-  mkdirSync(dirname(outPath), { recursive: true });
-  writeFileSync(outPath, JSON.stringify(summary, null, 2));
+  writeJSON(outJSON, summary);
+  if (outHTML) writeHTML(outHTML, summary);
+  if (outMD) writeMarkdown(outMD, summary);
+
+  const passingColor = passing === results.length ? c.green : c.yellow;
   console.log(
-    `\n✓ ${summary.passRate.passing}/${summary.passRate.total} passing — saved ${outPath}`,
+    `\n${passingColor}${passing}/${results.length} passing${c.reset} · p50 ${(summary.latencyP50Ms / 1000).toFixed(1)}s · p95 ${(summary.latencyP95Ms / 1000).toFixed(1)}s · ${c.dim}saved ${outJSON}${c.reset}`,
   );
+  if (outHTML) console.log(`${c.dim}HTML report: ${outHTML}${c.reset}`);
+  if (outMD) console.log(`${c.dim}Markdown report: ${outMD}${c.reset}`);
+
+  // Baseline diff
+  if (baselinePath) {
+    const baseline = loadBaseline(baselinePath);
+    if (baseline) {
+      const d = diff(summary, baseline);
+      console.log(`\n${c.bold}Diff vs baseline:${c.reset}`);
+      console.log(formatDiff(d));
+      if (failOnRegression && d.hasRegressions) {
+        console.error(`\n${c.red}✗ Regressions detected; exiting non-zero${c.reset}`);
+        process.exit(2);
+      }
+    } else {
+      console.log(`${c.yellow}⚠ baseline not found at ${baselinePath}; skipping diff${c.reset}`);
+    }
+  }
+
+  if (passing < results.length) process.exit(1);
 }
 
 main().catch((err) => {
-  console.error(err);
+  console.error(`${c.red}${err instanceof Error ? err.message : err}${c.reset}`);
   process.exit(1);
 });

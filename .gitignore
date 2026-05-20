@@ -1,4 +1,8 @@
 node_modules/
 cases.yml
-results.json
 public/
+results.json
+results.html
+results.md
+.env
+.env.local
