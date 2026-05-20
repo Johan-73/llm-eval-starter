@@ -1,0 +1,31 @@
+name: Run Evals
+
+on:
+  push:
+    branches: [main]
+    paths: ["cases.yml", "run.ts", "judge.ts"]
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+jobs:
+  evaluate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - run: npm install
+      - run: npm run run
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          CHAT_ENDPOINT_URL: ${{ secrets.CHAT_ENDPOINT_URL }}
+          EVAL_BYPASS_TOKEN: ${{ secrets.EVAL_BYPASS_TOKEN }}
+      - run: |
+          git config user.name "evals-bot"
+          git config user.email "evals-bot@users.noreply.github.com"
+          git add public/evals/results.json 2>/dev/null || true
+          git diff --staged --quiet || (git commit -m "chore(evals): update results.json [skip ci]" && git push)
